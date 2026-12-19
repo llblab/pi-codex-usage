@@ -258,7 +258,7 @@ export function createCodexUsageStatus(pi: ExtensionAPI) {
         return;
       publishRefresh(stateDir, claim, {
         ok: false,
-        error: result.errors.map((error) => error.message).join("; "),
+        error: [...new Set(result.errors.map((error) => error.message))].join("; "),
         unavailable: isUsageUnavailable(result.errors),
         rateLimited: result.errors.some((error) =>
           error.message.includes("returned 429"),

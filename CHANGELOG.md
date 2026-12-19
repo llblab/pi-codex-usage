@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.13.5: Pi-First Quota Lookup
+
+- Both `openai-codex` and `openai` models now stop at the first working Pi quota login without resolving lower-priority logins or reading Codex CLI credentials. The standard API-only Sign in with ChatGPT login still needs a compatible Pi login or a signed-in Codex CLI for quota.
+- If Pi cannot supply quota, the extension reads the current CLI login at fallback time, then tries the Codex app-server if direct HTTP fails. Repeated identical errors are recorded once per refresh. If both CLI paths reject an expired login, run `codex login` again; the shared refresh recovers without clearing the cache.
+
 ## 0.13.4: Direct Pi/Codex Auth Hotfix
 
 - Fixed the primary quota request falling back to Codex CLI app-server when Pi uses the newer `openai` Sign in with ChatGPT login. The extension recognizes both Pi OpenAI OAuth methods, records the newer API-scoped token as unavailable for `/wham/usage`, and uses legacy-compatible Pi or local Codex CLI credentials for the direct request before the preserved app-server fallback.

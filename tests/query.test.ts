@@ -3,7 +3,15 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after, before } from "node:test";
-import { queryUsage, resolveQuotaAuthCandidates } from "../lib/query.ts";
+import { queryUsage, quotaAuthCandidates } from "../lib/query.ts";
+import type { UsageQueryError } from "../lib/usage.ts";
+
+async function collectCandidates(ctx: Parameters<typeof quotaAuthCandidates>[0]) {
+  const errors: UsageQueryError[] = [];
+  const candidates = [];
+  for await (const candidate of quotaAuthCandidates(ctx, errors, () => true)) candidates.push(candidate);
+  return { candidates, errors };
+}
 
 type TestModel = { id: string; name: string; provider: string };
 const model = (provider: string, id = "current"): TestModel => ({ id, name: id, provider });
@@ -197,6 +205,51 @@ test("quota queries recheck leadership after asynchronous OpenAI subscription au
   } finally { globalThis.fetch = previous; }
 });
 
+test("a successful Pi request does not resolve lower-priority logins", async (t) => {
+  const resolved: string[] = [];
+  const ctx = authContext((candidate) => {
+    resolved.push(candidate.provider);
+    return { ok: true, apiKey: legacyJwt };
+  });
+  t.mock.method(globalThis, "fetch", async () => response());
+  assert.deepEqual(await queryUsage(ctx, { timeoutMs: 1000 }, model("openai"), () => true), expected);
+  assert.deepEqual(resolved, ["openai-codex"]);
+});
+
+test("rejected Pi credentials fall through in order to the latest CLI login", async (t) => {
+  const ctx = authContext((candidate) => ({
+    ok: true,
+    apiKey: candidate.provider === "openai-codex" ? legacyJwt : compatibleNewJwt,
+  }));
+  const requests: string[] = [];
+  await withCodexAuth({ tokens: { access_token: jwt({ sub: "previous-login" }) } }, async () => {
+    t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+      requests.push(new Headers(init.headers).get("authorization")!);
+      if (requests.length === 2) {
+        writeFileSync(join(tempDir, "auth.json"), JSON.stringify({ tokens: { access_token: codexJwt } }));
+      }
+      return requests.length < 3 ? new Response("", { status: 401 }) : response();
+    });
+    assert.deepEqual(await queryUsage(ctx, { timeoutMs: 1000 }, model("openai"), () => true), expected);
+    assert.deepEqual(requests, [legacyJwt, compatibleNewJwt, codexJwt].map((token) => `Bearer ${token}`));
+  });
+});
+
+test("lost leadership after HTTP failure stops further auth resolution and fallback", async (t) => {
+  let allowed = true;
+  const resolved: string[] = [];
+  const ctx = authContext((candidate) => {
+    resolved.push(candidate.provider);
+    return { ok: true, apiKey: legacyJwt };
+  });
+  t.mock.method(globalThis, "fetch", async () => {
+    allowed = false;
+    return new Response("", { status: 401 });
+  });
+  assert.equal(await queryUsage(ctx, { timeoutMs: 1000 }, model("openai"), () => allowed), undefined);
+  assert.deepEqual(resolved, ["openai-codex"]);
+});
+
 test("incompatible new Pi OAuth falls through to the local Codex CLI credential", async () => {
   const previous = globalThis.fetch;
   const active = model("openai");
@@ -231,6 +284,42 @@ test("incompatible new Pi OAuth falls through to the local Codex CLI credential"
   } finally { globalThis.fetch = previous; }
 });
 
+test("CLI app-server recovers a rejected direct request with a weekly-only quota", {
+  skip: process.platform === "win32" && "POSIX executable fixture; native Windows resolution is tested separately",
+}, async (t) => {
+  const previous = process.env.PATH;
+  const executable = join(tempDir, "codex");
+  writeFileSync(executable, `#!/usr/bin/env node
+const lines = require("node:readline").createInterface({ input: process.stdin });
+const methods = ["initialize", "initialized", "account/rateLimits/read"];
+lines.on("line", (line) => {
+  const { id, method } = JSON.parse(line);
+  if (method !== methods.shift()) process.exit(1);
+  if (method === "initialized") return;
+  const result = method === "initialize" ? {} : {
+    rateLimits: { limitId: "codex", primary: { usedPercent: 16, resetsAt: 1800000000 } },
+  };
+  console.log(JSON.stringify({ id, result }));
+});
+`, { mode: 0o700 });
+  process.env.PATH = `${tempDir}:${previous}`;
+  t.after(() => {
+    process.env.PATH = previous;
+    rmSync(executable, { force: true });
+  });
+  const ctx = authContext(({ provider }) => provider === "openai"
+    ? { ok: true, apiKey: incompatibleNewJwt }
+    : { ok: false, error: "No legacy login" });
+  const fetch = t.mock.method(globalThis, "fetch", async () => new Response("", { status: 401 }));
+  await withCodexAuth({ tokens: { access_token: codexJwt } }, async () => {
+    const result = await queryUsage(ctx, { timeoutMs: 5000 }, model("openai"), () => true);
+    assert.deepEqual(result, { ok: true, report: { snapshots: [{
+      limitId: "codex", primary: { usedPercent: 16, resetAt: 1800000000000 }, secondary: undefined,
+    }] } });
+    assert.equal(fetch.mock.callCount(), 1);
+  });
+});
+
 test("legacy Pi auth and Codex CLI auth are preferred over incompatible new Pi OAuth", async () => {
   await withCodexAuth({
     auth_mode: "chatgpt",
@@ -239,10 +328,7 @@ test("legacy Pi auth and Codex CLI auth are preferred over incompatible new Pi O
     const ctx = authContext((candidate) => candidate.provider === "openai-codex"
       ? { ok: true, headers: { Authorization: `Bearer ${legacyJwt}` } }
       : { ok: true, apiKey: incompatibleNewJwt, headers: {} });
-    const { candidates, errors } = await resolveQuotaAuthCandidates(
-      ctx,
-      { CODEX_HOME: tempDir } as NodeJS.ProcessEnv,
-    );
+    const { candidates, errors } = await collectCandidates(ctx);
 
     assert.deepEqual(candidates.map((candidate) => candidate.source), [
       "pi-auth-openai-codex",
@@ -260,10 +346,7 @@ test("new Pi OAuth is used when its token carries a Codex account claim", async 
   const ctx = authContext((candidate) => candidate.provider === "openai"
     ? { ok: true, apiKey: compatibleNewJwt, headers: {} }
     : { ok: false, error: "No legacy subscription auth" });
-  const { candidates } = await resolveQuotaAuthCandidates(
-    ctx,
-    { CODEX_HOME: tempDir } as NodeJS.ProcessEnv,
-  );
+  const { candidates } = await collectCandidates(ctx);
 
   assert.deepEqual(candidates.map((candidate) => candidate.source), ["pi-auth-openai"]);
   assert.equal(candidates[0]?.headers["ChatGPT-Account-Id"], "account-fixture");
@@ -272,10 +355,7 @@ test("new Pi OAuth is used when its token carries a Codex account claim", async 
 test("API key auth and non-Codex CLI credentials are skipped", async () => {
   await withCodexAuth({ auth_mode: "apikey", OPENAI_API_KEY: "sk-fixture" }, async () => {
     const ctx = authContext(() => ({ ok: true, apiKey: "sk-fixture", headers: {} }));
-    const { candidates, errors } = await resolveQuotaAuthCandidates(
-      ctx,
-      { CODEX_HOME: tempDir } as NodeJS.ProcessEnv,
-    );
+    const { candidates, errors } = await collectCandidates(ctx);
 
     assert.deepEqual(candidates, []);
     assert.ok(errors.some((error) => error.source === "codex-cli-auth"));
@@ -291,10 +371,7 @@ test("expired Codex CLI tokens and failed Pi auth resolve to unavailable sources
     },
   }, async () => {
     const ctx = authContext(() => ({ ok: false, error: "No subscription auth" }));
-    const { candidates, errors } = await resolveQuotaAuthCandidates(
-      ctx,
-      { CODEX_HOME: tempDir } as NodeJS.ProcessEnv,
-    );
+    const { candidates, errors } = await collectCandidates(ctx);
 
     assert.deepEqual(candidates, []);
     assert.ok(errors.some((error) => error.source === "pi-auth-openai-codex"));

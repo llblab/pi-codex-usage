@@ -22,10 +22,6 @@ type QuotaAuthCandidate = {
   source: UsageSource;
   headers: Record<string, string>;
 };
-type QuotaAuthResolution = {
-  candidates: QuotaAuthCandidate[];
-  errors: UsageQueryError[];
-};
 type RpcResponse = {
   id?: unknown;
   result?: unknown;
@@ -45,12 +41,7 @@ export async function queryUsage(
 ): Promise<QueryUsageResult | undefined> {
   const errors: UsageQueryError[] = [];
   if (!mayQuery()) return undefined;
-  const auth = await resolveQuotaAuthCandidates(ctx);
-  errors.push(...auth.errors);
-  if (!mayQuery()) return undefined;
-
-  for (const candidate of auth.candidates) {
-    if (!mayQuery()) return undefined;
+  for await (const candidate of quotaAuthCandidates(ctx, errors, mayQuery)) {
     try {
       const report = await queryViaQuotaAuth(candidate, options.timeoutMs, mayQuery);
       if (!report) return undefined;
@@ -118,16 +109,16 @@ async function queryViaQuotaAuth(
 
 // --- Auth Candidates ---
 
-export async function resolveQuotaAuthCandidates(
+// Resolve on demand: a working Pi login must not depend on other logins or touch CLI auth.
+export async function* quotaAuthCandidates(
   ctx: ExtensionContext,
-  env: NodeJS.ProcessEnv = process.env,
-  now = Date.now(),
-): Promise<QuotaAuthResolution> {
-  const candidates: QuotaAuthCandidate[] = [];
-  const errors: UsageQueryError[] = [];
+  errors: UsageQueryError[],
+  mayQuery: () => boolean,
+): AsyncGenerator<QuotaAuthCandidate> {
   const seenTokens = new Set<string>();
 
   for (const model of orderedCodexAuthModels(ctx)) {
+    if (!mayQuery()) return;
     if (model.provider === NEW_PROVIDER && !ctx.modelRegistry.isUsingOAuth(model)) continue;
     const source: UsageSource = model.provider === NEW_PROVIDER
       ? "pi-auth-openai"
@@ -148,7 +139,7 @@ export async function resolveQuotaAuthCandidates(
     if (!hasHeader(headers, "Authorization") && auth.apiKey)
       headers.Authorization = `Bearer ${auth.apiKey}`;
     const token = bearerToken(headers);
-    if (!token || token.startsWith("sk-")) continue;
+    if (!token || token.startsWith("sk-") || seenTokens.has(token)) continue;
     const accountId = headerValue(headers, CODEX_USAGE_ACCOUNT_HEADER) ?? chatgptAccountId(token);
     if (model.provider === NEW_PROVIDER && !accountId) {
       errors.push({
@@ -157,7 +148,7 @@ export async function resolveQuotaAuthCandidates(
       });
       continue;
     }
-    if (isExpiredToken(token, now)) {
+    if (isExpiredToken(token, Date.now())) {
       errors.push({ source, message: "Pi OpenAI subscription token has expired" });
       continue;
     }
@@ -165,32 +156,21 @@ export async function resolveQuotaAuthCandidates(
       headers[CODEX_USAGE_ACCOUNT_HEADER] = accountId;
     if (!hasHeader(headers, "User-Agent")) headers["User-Agent"] = USER_AGENT;
     if (!hasHeader(headers, "Accept")) headers.Accept = "application/json";
-    if (seenTokens.has(token)) continue;
     seenTokens.add(token);
-    candidates.push({ source, headers });
+    yield { source, headers };
   }
 
-  const codexCli = readCodexCliAuth(env, now);
-  if (codexCli) {
-    const token = bearerToken(codexCli.headers);
-    if (token && !seenTokens.has(token)) {
-      seenTokens.add(token);
-      candidates.push(codexCli);
-    }
-  } else {
+  if (!mayQuery()) return;
+  const codexCli = readCodexCliAuth(process.env, Date.now());
+  if (!codexCli) {
     errors.push({
       source: "codex-cli-auth",
       message: "No usable Codex CLI ChatGPT auth was available",
     });
+    return;
   }
-
-  if (candidates.length === 0 && errors.length === 0) {
-    errors.push({
-      source: "pi-auth",
-      message: "No Pi OpenAI Codex subscription auth was available. Use an openai or openai-codex subscription model or run /login for OpenAI ChatGPT.",
-    });
-  }
-  return { candidates, errors };
+  const token = bearerToken(codexCli.headers);
+  if (token && !seenTokens.has(token)) yield codexCli;
 }
 
 function orderedCodexAuthModels(ctx: ExtensionContext): PiModel[] {

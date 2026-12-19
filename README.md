@@ -167,18 +167,23 @@ The value is the same compact quota bar plus weekly reset countdown used by the 
 
 ## Auth
 
-The extension tries usage sources in this order:
+Choose your login in Pi:
 
-1. Pi's legacy `openai-codex` subscription OAuth, resolved through `modelRegistry.getApiKeyAndHeaders()`
-2. Pi's newer `openai` Sign in with ChatGPT OAuth, when its token carries a Codex account claim
-3. The local Codex CLI `auth.json` ChatGPT credential, read directly without spawning a process
-4. `codex app-server --listen stdio://`
+- **`openai-codex`**: A working Pi subscription login can supply quota directly. No Codex CLI installation or login is needed.
+- **`openai`**: Sign in with ChatGPT can run models without granting access to the Codex quota endpoint. For this API-only login, keep a separate `openai-codex` login in Pi or run `codex login` with the same ChatGPT account. The displayed quota belongs to the login that supplies it, not necessarily the account running the model.
 
-The `/wham/usage` endpoint accepts legacy Codex-shaped OAuth tokens and rejects the newer `openai` Sign in with ChatGPT token: it is scoped for `api.openai.com/v1`, has no `chatgpt_account_id` claim, and returns 401 even when an account header is supplied. The extension detects that token, records it as unavailable, and does not send it to the quota endpoint. Both Pi login methods are recognized; use `/login openai-codex` for a directly usable Pi credential, or keep the Codex CLI logged in for the direct local auth source. Compatible tokens get `ChatGPT-Account-Id` from Pi headers or the token's `https://api.openai.com/auth` claim. The Codex CLI source reads `$CODEX_HOME/auth.json` (default `~/.codex/auth.json`), accepts ChatGPT-mode credentials (`auth_mode: "chatgpt"` or legacy files without a mode), skips expired tokens, and never persists tokens.
+The extension stops at the first usable report:
+
+1. Try Pi's `openai-codex` subscription login, even while an `openai` model is active.
+2. Try Pi's `openai` OAuth only when compatible with Codex (`ChatGPT-Account-Id` header or `chatgpt_account_id` claim). Skip API keys and the standard API-only Sign in with ChatGPT token.
+3. Only then read the current ChatGPT login from `$CODEX_HOME/auth.json` (default `~/.codex/auth.json`) and try the same direct HTTP request without starting a process.
+4. If direct requests cannot supply quota, start `codex app-server --listen stdio://` and request `account/rateLimits/read`.
+
+The CLI paths can share a login. If both report expired credentials, `codex login status` alone does not prove that the server accepts them. Reauthenticate with `codex login` and allow up to five minutes for the next shared retry after repeated authentication failures. A successful refresh clears the failure state. No cache deletion is required.
 
 On Windows, the fallback resolves the native `codex.exe` from PATH or from the npm platform package behind a `codex.cmd` shim, then launches it directly without a shell. If Codex is missing, install it with `npm install -g @openai/codex@latest` and restart Pi so it inherits the updated PATH.
 
-Selecting an `openai` model enables the status and Fast toggle. The extension uses Pi's resolved auth headers/token, checks `modelRegistry.isUsingOAuth` before using `openai` credentials, and keeps the Codex CLI fallback. OpenAI API keys are not ChatGPT subscription auth and do not expose these quotas; `openai` API-key credentials are skipped, not sent to the ChatGPT quota endpoint. Without subscription auth/quota, the quota status is `n/a` when all sources report an unavailable state. Fast works independently of subscription auth.
+When all sources report unavailable quota, the status is `n/a`. Fast works independently of subscription auth.
 
 ## License
 
